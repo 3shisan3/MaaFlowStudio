@@ -24,6 +24,7 @@ from .config import (
     save_config,
 )
 from .demo_game import DemoGameController
+from .doctor import run_doctor
 from .exporter import export_for_m9a, export_for_maapcr, export_new_game_project, inspect_target_project
 from .image_ops import image_to_jpeg, png_to_image
 from .maa_bridge import MaaNativeController, MaaRuntime, WIN32_PRESETS
@@ -415,6 +416,15 @@ def create_server(app: StudioApp, host: str, port: int) -> ThreadingHTTPServer:
                     self._serve_file(WEB_DIR / path.lstrip("/"))
                 elif path == "/api/status":
                     self._send_json(app.get_status())
+                elif path == "/api/doctor":
+                    self._send_json(run_doctor(app.config, app.runtime))
+                elif path == "/api/trace":
+                    sdir = app.store.session_dir(app.current_session_id)
+                    tp = sdir / "last_trace.json"
+                    if tp.exists():
+                        self._send_json(json.loads(tp.read_text(encoding="utf-8")))
+                    else:
+                        self._send_json({"empty": True, "events": []})
                 elif path == "/api/devices/adb":
                     self._send_json({"devices": app.runtime.discover_adb_devices()})
                 elif path == "/api/devices/win32":
@@ -599,6 +609,77 @@ def create_server(app: StudioApp, host: str, port: int) -> ThreadingHTTPServer:
                     app.store.save_steps(app.current_session_id, steps)
                     self._send_json({"ok": True, "step": updated.to_dict(), "steps": [s.to_dict() for s in steps]})
 
+                elif path == "/api/steps/probe":
+                    step_id = str(body.get("step_id", ""))
+                    use_live = bool(body.get("use_live", True))
+                    steps = app.store.load_steps(app.current_session_id)
+                    sdir = app.store.session_dir(app.current_session_id)
+                    target = next((s for s in steps if s.step_id == step_id), None)
+                    if target is None:
+                        self._send_json({"error": f"找不到步骤: {step_id}"}, status=404)
+                        return
+                    if use_live and app.recorder.controller and app.recorder.controller.is_connected():
+                        snap = app.recorder.capture_once() or app.recorder.get_latest_frame()
+                        if snap is None:
+                            raise RuntimeError("无法获取实况画面")
+                        screen_png = snap.png
+                    else:
+                        pp = sdir / target.pre_frame_file
+                        if not pp.exists():
+                            raise RuntimeError("未连接设备且找不到原截图")
+                        screen_png = pp.read_bytes()
+                    probe = app.analyzer.probe_step_on_image(sdir, target, screen_png)
+                    self._send_json({"ok": True, "probe": probe})
+
+                elif path == "/api/steps/green_mask":
+                    step_id = str(body.get("step_id", ""))
+                    enable = bool(body.get("enable", True))
+                    tolerance = int(body.get("tolerance", 38))
+                    steps = app.store.load_steps(app.current_session_id)
+                    sdir = app.store.session_dir(app.current_session_id)
+                    target = next((s for s in steps if s.step_id == step_id), None)
+                    if target is None:
+                        self._send_json({"error": f"找不到步骤: {step_id}"}, status=404)
+                        return
+                    res = app.analyzer.toggle_green_mask_for_step(sdir, target, enable=enable, tolerance=tolerance)
+                    app.store.save_steps(app.current_session_id, steps)
+                    self._send_json({"ok": True, **res, "steps": [s.to_dict() for s in steps]})
+
+                elif path == "/api/steps/sample_color":
+                    step_id = str(body.get("step_id", ""))
+                    use_live = bool(body.get("use_live", False))
+                    steps = app.store.load_steps(app.current_session_id)
+                    sdir = app.store.session_dir(app.current_session_id)
+                    target = next((s for s in steps if s.step_id == step_id), None)
+                    if target is None:
+                        self._send_json({"error": f"找不到步骤: {step_id}"}, status=404)
+                        return
+                    screen_png = None
+                    if use_live and app.recorder.controller and app.recorder.controller.is_connected():
+                        snap = app.recorder.capture_once() or app.recorder.get_latest_frame()
+                        if snap:
+                            screen_png = snap.png
+                    res = app.analyzer.sample_color_for_step(sdir, target, screen_png=screen_png)
+                    app.store.save_steps(app.current_session_id, steps)
+                    self._send_json({"ok": True, **res, "steps": [s.to_dict() for s in steps]})
+
+                elif path == "/api/steps/add_variant":
+                    step_id = str(body.get("step_id", ""))
+                    if not app.recorder.controller or not app.recorder.controller.is_connected():
+                        raise RuntimeError("请先连接设备/游戏，并停留在要追加变体的游戏画面上")
+                    snap = app.recorder.capture_once() or app.recorder.get_latest_frame()
+                    if snap is None:
+                        raise RuntimeError("无法获取当前实况画面")
+                    steps = app.store.load_steps(app.current_session_id)
+                    sdir = app.store.session_dir(app.current_session_id)
+                    target = next((s for s in steps if s.step_id == step_id), None)
+                    if target is None:
+                        self._send_json({"error": f"找不到步骤: {step_id}"}, status=404)
+                        return
+                    res = app.analyzer.add_variant_from_live_screen(sdir, target, snap.png)
+                    app.store.save_steps(app.current_session_id, steps)
+                    self._send_json({"ok": True, **res, "steps": [s.to_dict() for s in steps]})
+
                 elif path == "/api/verify/start":
                     if not app.recorder.controller or not app.recorder.controller.is_connected():
                         raise RuntimeError("请先连接设备/游戏窗口")
@@ -613,6 +694,7 @@ def create_server(app: StudioApp, host: str, port: int) -> ThreadingHTTPServer:
                         compile_options=opt,
                         tasks=tasks,
                         only_task_id=body.get("only_task_id") or None,
+                        start_step_id=body.get("start_step_id") or None,
                         pause_capture_cb=app.recorder.pause_capture,
                         timeout_sec=float(body.get("timeout_sec", 180)),
                     )

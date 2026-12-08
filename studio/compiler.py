@@ -33,6 +33,55 @@ class CompileOptions:
     include_combo_task: bool = True
 
 
+# 借鉴 prettier-plugin-maafw-sort：按 MaaFramework 节点执行生命周期排序 JSON 字段
+_NODE_FIELD_ORDER = [
+    "desc",
+    "enabled",
+    "max_hit",
+    "recognition",
+    "roi",
+    "roi_offset",
+    "template",
+    "green_mask",
+    "expected",
+    "method",
+    "lower",
+    "upper",
+    "count",
+    "threshold",
+    "order_by",
+    "inverse",
+    "pre_wait_freezes",
+    "pre_delay",
+    "action",
+    "target",
+    "target_offset",
+    "begin",
+    "end",
+    "duration",
+    "key",
+    "dx",
+    "dy",
+    "repeat",
+    "repeat_wait_freezes",
+    "repeat_delay",
+    "post_wait_freezes",
+    "post_delay",
+    "rate_limit",
+    "timeout",
+    "next",
+    "on_error",
+    "anchor",
+    "focus",
+    "attach",
+]
+_ORDER_RANK = {k: i for i, k in enumerate(_NODE_FIELD_ORDER)}
+
+
+def sort_node_fields(node: dict[str, Any]) -> dict[str, Any]:
+    return dict(sorted(node.items(), key=lambda kv: (_ORDER_RANK.get(kv[0], 999), kv[0])))
+
+
 def _make_node_base(
     step: AnalyzedStep,
     image_subdir: str,
@@ -44,18 +93,40 @@ def _make_node_base(
     reco_param: dict[str, Any] = {}
 
     if reco_type == "OCR":
-        if step.expected_text:
-            reco_param["expected"] = step.expected_text
+        exps = [step.expected_text, *(step.extra_expected_texts or [])]
+        exps = [e for e in exps if e]
+        if len(exps) == 1:
+            reco_param["expected"] = exps[0]
+        elif len(exps) > 1:
+            reco_param["expected"] = exps
         if step.roi and len(step.roi) == 4:
             reco_param["roi"] = [int(v) for v in step.roi]
         if step.threshold and step.threshold != 0.3:
             reco_param["threshold"] = round(float(step.threshold), 2)
-    elif reco_type == "TemplateMatch":
-        tpl_rel = f"{image_subdir}/{step.template_file}" if image_subdir else step.template_file
-        reco_param["template"] = tpl_rel.replace("\\", "/")
+    elif reco_type in ("TemplateMatch", "FeatureMatch"):
+        tpls = [step.template_file, *(step.extra_templates or [])]
+        tpls = [t for t in tpls if t]
+        rel_tpls = [(f"{image_subdir}/{t}" if image_subdir else t).replace("\\", "/") for t in tpls]
+        if len(rel_tpls) == 1:
+            reco_param["template"] = rel_tpls[0]
+        elif len(rel_tpls) > 1:
+            reco_param["template"] = rel_tpls
+        if step.green_mask:
+            reco_param["green_mask"] = True
         if step.roi and len(step.roi) == 4:
             reco_param["roi"] = [int(v) for v in step.roi]
-        reco_param["threshold"] = round(float(step.threshold or 0.8), 2)
+        if reco_type == "TemplateMatch":
+            reco_param["threshold"] = round(float(step.threshold or 0.8), 2)
+        else:
+            reco_param["count"] = max(2, int(step.feature_count or 4))
+    elif reco_type == "ColorMatch":
+        reco_param["method"] = 4  # RGB
+        if len(step.color_lower) == 3 and len(step.color_upper) == 3:
+            reco_param["lower"] = [[int(v) for v in step.color_lower]]
+            reco_param["upper"] = [[int(v) for v in step.color_upper]]
+        reco_param["count"] = max(10, int(step.color_count or 120))
+        if step.roi and len(step.roi) == 4:
+            reco_param["roi"] = [int(v) for v in step.roi]
     else:
         reco_type = "DirectHit"
 
@@ -119,6 +190,7 @@ def compile_multi_task_bundle(
     options: CompileOptions,
     existing_node_names: set[str] | None = None,
     only_task_id: str | None = None,
+    start_step_id: str | None = None,
 ) -> dict[str, Any]:
     """将多任务分组 + 步骤列表编译为完整的 MaaFramework v5 Pipeline 资产包。"""
     profile = ANTI_LAG_PROFILES.get(options.anti_lag_profile, ANTI_LAG_PROFILES["standard"])
@@ -143,6 +215,16 @@ def compile_multi_task_bundle(
     ]
     if only_task_id:
         active_tasks = [t for t in active_tasks if t.task_id == only_task_id]
+
+    # 支持「从此步续跑」：如果指定 start_step_id，自动裁剪该步之前的主步骤（保留所有全局容错）
+    if start_step_id:
+        target_step = next((s for s in enabled_steps if s.step_id == start_step_id and not s.is_global_guard), None)
+        if target_step is not None:
+            active_tasks = [t for t in active_tasks if t.task_id == target_step.task_id]
+            task_main = [s for s in enabled_steps if not s.is_global_guard and s.task_id == target_step.task_id]
+            start_pos = next((i for i, s in enumerate(task_main) if s.step_id == start_step_id), 0)
+            keep_ids = {s.step_id for s in task_main[start_pos:]}
+            enabled_steps = [s for s in enabled_steps if s.is_global_guard or s.step_id in keep_ids]
 
     pipeline: dict[str, Any] = {}
     step_to_node: dict[str, str] = {}
@@ -279,7 +361,7 @@ def compile_multi_task_bundle(
                     options.auto_retry
                     and options.verify_last_step_gone
                     and max_retry > 0
-                    and st.recognition_type in ("OCR", "TemplateMatch")
+                    and st.recognition_type in ("OCR", "TemplateMatch", "FeatureMatch", "ColorMatch")
                 )
                 if can_confirm_gone:
                     confirm_name = _alloc_unique(f"{cur_name}_ConfirmGone", used_names)
@@ -397,16 +479,30 @@ def compile_multi_task_bundle(
         )
         default_entry = combo_entry
 
-    used_templates = sorted(
-        {s.template_file for s in enabled_steps if s.recognition_type == "TemplateMatch" and s.template_file}
-    )
+    used_tpl_set: set[str] = set()
+    for s in enabled_steps:
+        if s.recognition_type in ("TemplateMatch", "FeatureMatch"):
+            if s.template_file:
+                used_tpl_set.add(s.template_file)
+            for et in s.extra_templates or []:
+                if et:
+                    used_tpl_set.add(et)
+    used_templates = sorted(used_tpl_set)
+
+    # 按 MaaFramework 节点生命周期统一排序字段（借鉴 prettier-plugin-maafw-sort）
+    pipeline = {k: sort_node_fields(v) for k, v in pipeline.items()}
+    per_task_pipelines = {
+        tid: {k: sort_node_fields(v) for k, v in pmap.items()}
+        for tid, pmap in per_task_pipelines.items()
+    }
+    guard_nodes_sorted = {gn: pipeline[gn] for gn in guard_node_names}
 
     return {
         "entry": default_entry,
         "tasks": compiled_tasks,
         "pipeline": pipeline,
         "per_task_pipelines": per_task_pipelines,
-        "guard_nodes": {gn: pipeline[gn] for gn in guard_node_names},
+        "guard_nodes": guard_nodes_sorted,
         "step_to_node": step_to_node,
         "node_to_step": node_to_step,
         "image_subdir": subdir,
@@ -428,6 +524,7 @@ def compile_pipeline(
     tasks: list[TaskSegment] | None = None,
     existing_node_names: set[str] | None = None,
     only_task_id: str | None = None,
+    start_step_id: str | None = None,
 ) -> dict[str, Any]:
     """向后兼容封装：统一委托至 compile_multi_task_bundle。"""
     return compile_multi_task_bundle(
@@ -436,4 +533,5 @@ def compile_pipeline(
         options=options,
         existing_node_names=existing_node_names,
         only_task_id=only_task_id,
+        start_step_id=start_step_id,
     )

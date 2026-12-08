@@ -247,3 +247,133 @@ def generate_crop_candidates(
             continue
         unique.append((tag, box))
     return unique
+
+
+def apply_auto_green_mask(img: Image.Image, tolerance: int = 38) -> tuple[Image.Image, float]:
+    """借鉴 Auto-Green-Background：从四角边缘泛洪识别并涂绿（RGB 0,255,0）外围背景像素。
+
+    用于 MaaFramework TemplateMatch(green_mask=true)，完美保护圆形/异形图标不受动态主城背景干扰。
+    返回 (涂绿后的新图, 被涂绿的像素占比)。
+    """
+    rgb = img.convert("RGB").copy()
+    w, h = rgb.size
+    if w < 12 or h < 12:
+        return rgb, 0.0
+    pix = rgb.load()
+
+    # 从 4 个角点及四边外圈采样背景锚点颜色
+    seeds: list[tuple[int, int]] = [
+        (0, 0),
+        (w - 1, 0),
+        (0, h - 1),
+        (w - 1, h - 1),
+        (w // 2, 0),
+        (w // 2, h - 1),
+        (0, h // 2),
+        (w - 1, h // 2),
+    ]
+    # 保护最中心核心区域（半径 22%），防止纯色按钮主体被误穿透
+    core_x1, core_x2 = int(w * 0.28), int(w * 0.72)
+    core_y1, core_y2 = int(h * 0.28), int(h * 0.72)
+
+    visited = bytearray(w * h)
+    masked = bytearray(w * h)
+    tol_sq = tolerance * tolerance * 3
+
+    def _color_close(c1: tuple[int, int, int], c2: tuple[int, int, int]) -> bool:
+        dr = c1[0] - c2[0]
+        dg = c1[1] - c2[1]
+        db = c1[2] - c2[2]
+        return (dr * dr + dg * dg + db * db) <= tol_sq
+
+    # 先从 4 个角进行连通域泛洪（只吃与角背景色相近且不在中心保护区的像素）
+    for sx, sy in seeds[:4]:
+        ref_col = pix[sx, sy]
+        stack = [(sx, sy)]
+        while stack:
+            x, y = stack.pop()
+            idx = y * w + x
+            if visited[idx]:
+                continue
+            if core_x1 <= x <= core_x2 and core_y1 <= y <= core_y2:
+                continue
+            cur = pix[x, y]
+            if not _color_close(cur, ref_col):
+                continue
+            visited[idx] = 1
+            masked[idx] = 1
+            if x > 0 and not visited[idx - 1]:
+                stack.append((x - 1, y))
+            if x + 1 < w and not visited[idx + 1]:
+                stack.append((x + 1, y))
+            if y > 0 and not visited[idx - w]:
+                stack.append((x, y - 1))
+            if y + 1 < h and not visited[idx + w]:
+                stack.append((x, y + 1))
+
+    masked_cnt = sum(masked)
+    total = w * h
+    ratio = masked_cnt / float(total)
+
+    # 如果四周色差小导致角泛洪没吃掉多少背景，则默认把四角极边缘圆角外侧（切角 12%）涂绿保护圆角按钮
+    if ratio < 0.03:
+        rx, ry = max(4, int(w * 0.14)), max(4, int(h * 0.14))
+        for y in range(h):
+            for x in range(w):
+                dx = rx - x if x < rx else (x - (w - 1 - rx) if x >= w - rx else 0)
+                dy = ry - y if y < ry else (y - (h - 1 - ry) if y >= h - ry else 0)
+                if dx > 0 and dy > 0 and (dx * dx) / float(rx * rx) + (dy * dy) / float(ry * ry) > 1.0:
+                    masked[y * w + x] = 1
+        masked_cnt = sum(masked)
+        ratio = masked_cnt / float(total)
+
+    # 安全阀：如果涂绿超过 68%，说明前景与角同色，放弃涂绿回退原图
+    if ratio > 0.68:
+        return rgb, 0.0
+
+    for y in range(h):
+        row_off = y * w
+        for x in range(w):
+            if masked[row_off + x]:
+                pix[x, y] = (0, 255, 0)
+    return rgb, round(ratio, 3)
+
+
+def sample_dominant_color_range(
+    img: Image.Image,
+    box_xywh: list[int],
+    margin: int = 26,
+) -> tuple[list[int], list[int], int]:
+    """借鉴 MFAToolsPlus：从按钮核心区域自动采样稳健 RGB 颜色上下界与像素数（供 ColorMatch 使用）。"""
+    w, h = img.size
+    x, y, bw, bh = [int(v) for v in box_xywh]
+    # 取内部 60% 核心区避开边框反色
+    ix1, iy1, ix2, iy2 = clamp_box(
+        x + int(bw * 0.2),
+        y + int(bh * 0.2),
+        x + int(bw * 0.8),
+        y + int(bh * 0.8),
+        w,
+        h,
+    )
+    patch = img.crop((ix1, iy1, ix2, iy2)).convert("RGB")
+    stat = ImageStat.Stat(patch)
+    r_m, g_m, b_m = [int(round(v)) for v in stat.mean[:3]]
+    r_s, g_s, b_s = [int(round(v)) for v in stat.stddev[:3]]
+
+    pad_r = max(margin, min(55, int(r_s * 1.4)))
+    pad_g = max(margin, min(55, int(g_s * 1.4)))
+    pad_b = max(margin, min(55, int(b_s * 1.4)))
+
+    lower = [max(0, r_m - pad_r), max(0, g_m - pad_g), max(0, b_m - pad_b)]
+    upper = [min(255, r_m + pad_r), min(255, g_m + pad_g), min(255, b_m + pad_b)]
+
+    # 统计实际落入区间的像素数并取 45% 作为稳健阈值
+    pix = list(patch.getdata())
+    hits = sum(
+        1
+        for r, g, b in pix
+        if lower[0] <= r <= upper[0] and lower[1] <= g <= upper[1] and lower[2] <= b <= upper[2]
+    )
+    count = max(25, int(hits * 0.45))
+    return lower, upper, count

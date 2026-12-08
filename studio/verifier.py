@@ -73,7 +73,7 @@ def _extract_reco(node: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     if isinstance(reco, dict):
         return str(reco.get("type", "DirectHit")), dict(reco.get("param") or {})
     param: dict[str, Any] = {}
-    for k in ("roi", "expected", "template", "threshold", "order_by"):
+    for k in ("roi", "expected", "template", "green_mask", "threshold", "order_by", "method", "lower", "upper", "count"):
         if k in node:
             param[k] = node[k]
     return str(reco), param
@@ -113,12 +113,15 @@ class DryRunVerifier:
         compile_options: CompileOptions,
         tasks: list[TaskSegment] | None = None,
         only_task_id: str | None = None,
+        start_step_id: str | None = None,
         pause_capture_cb: Callable[[bool], None] | None = None,
         timeout_sec: float = 180.0,
     ) -> dict[str, Any]:
         if self.running:
             raise RuntimeError("已有试跑任务正在运行，请先停止")
-        compiled = compile_pipeline(steps, compile_options, tasks=tasks, only_task_id=only_task_id)
+        compiled = compile_pipeline(
+            steps, compile_options, tasks=tasks, only_task_id=only_task_id, start_step_id=start_step_id
+        )
         bundle = materialize_runtime_bundle(session_dir, compiled)
 
         self._stop_flag.clear()
@@ -130,16 +133,22 @@ class DryRunVerifier:
                 pause_capture_cb(True)
             t0 = time.monotonic()
             retry_count = 0
+            guard_hits = 0
             failed_node = ""
             node_to_step = compiled["node_to_step"]
-            self.on_event("verify_start", {"entry": compiled["entry"], "stats": compiled["stats"]})
+            trace_events: list[dict[str, Any]] = []
+            self.on_event("verify_start", {"entry": compiled["entry"], "stats": compiled["stats"], "start_step_id": start_step_id})
 
             def _emit_node_event(msg: str, detail: dict[str, Any]):
-                nonlocal retry_count, failed_node
+                nonlocal retry_count, guard_hits, failed_node
                 nname = str(detail.get("name", ""))
                 step_id = node_to_step.get(nname, "")
-                if msg == "Node.Recognition.Succeeded" and nname.endswith("_Retry"):
+                is_retry = nname.endswith("_Retry")
+                is_jb = bool(detail.get("jump_back"))
+                if msg == "Node.Recognition.Succeeded" and is_retry:
                     retry_count += 1
+                if msg == "Node.Recognition.Succeeded" and is_jb and "_Guard" in nname:
+                    guard_hits += 1
                 if msg in ("Node.PipelineNode.Failed", "Node.Action.Failed"):
                     failed_node = nname
                 payload = {
@@ -148,8 +157,12 @@ class DryRunVerifier:
                     "step_id": step_id,
                     "detail": detail,
                     "retry_count": retry_count,
+                    "is_retry": is_retry,
+                    "is_jumpback": is_jb,
                     "ts": round(time.monotonic() - t0, 2),
                 }
+                if len(trace_events) < 300:
+                    trace_events.append(payload)
                 self.on_event("verify_event", payload)
 
             try:
@@ -178,14 +191,51 @@ class DryRunVerifier:
                 elapsed = round(time.monotonic() - t0, 2)
                 succeeded = status == MAA_STATUS_SUCCEEDED
                 cancelled = self._stop_flag.is_set() or status == MAA_STATUS_CANCELLED
-                result = {
+
+                # 失败时留存现场截图作为排障证据（借鉴 MaaTrace / MaaEvidenceKit）
+                failure_screen = ""
+                if (not succeeded) and (not cancelled):
+                    try:
+                        fpng, _, _ = controller.screencap()
+                        failure_screen = "last_failure_screen.png"
+                        (session_dir / failure_screen).write_bytes(fpng)
+                    except Exception:
+                        failure_screen = ""
+
+                trace_doc = {
+                    "recorded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "entry": compiled["entry"],
+                    "only_task_id": only_task_id or "",
+                    "start_step_id": start_step_id or "",
                     "status": "cancelled" if cancelled else ("succeeded" if succeeded else "failed"),
                     "code": status,
                     "elapsed_sec": elapsed,
                     "retry_count": retry_count,
+                    "guard_hits": guard_hits,
                     "failed_node": failed_node,
                     "failed_step_id": node_to_step.get(failed_node, ""),
+                    "failure_screen": failure_screen,
                     "error": err,
+                    "events": trace_events,
+                }
+                try:
+                    (session_dir / "last_trace.json").write_text(
+                        json.dumps(trace_doc, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                except Exception:
+                    pass
+
+                result = {
+                    "status": trace_doc["status"],
+                    "code": status,
+                    "elapsed_sec": elapsed,
+                    "retry_count": retry_count,
+                    "guard_hits": guard_hits,
+                    "failed_node": failed_node,
+                    "failed_step_id": trace_doc["failed_step_id"],
+                    "failure_screen": failure_screen,
+                    "error": err,
+                    "events_count": len(trace_events),
                     "takeover_available": (not succeeded) and (not cancelled),
                 }
                 self.last_result = result
@@ -244,33 +294,71 @@ class DryRunVerifier:
             if reco_type == "DirectHit":
                 hit = True
             elif reco_type == "OCR":
-                res = self.runtime.recognize_ocr(
-                    screen_png,
-                    roi=param.get("roi"),
-                    expected=param.get("expected"),
-                    threshold=float(param.get("threshold", 0.3)),
-                )
-                hit = bool(res.get("hit"))
-                box = res.get("box") or [0, 0, 0, 0]
-                best = (res.get("detail") or {}).get("best") or {}
-                score = float(best.get("score", 0.0))
-            elif reco_type == "TemplateMatch":
-                tpl_ref = param.get("template", "")
-                if isinstance(tpl_ref, list):
-                    tpl_ref = tpl_ref[0] if tpl_ref else ""
-                tpl_path = img_root / str(tpl_ref)
-                if tpl_path.exists():
-                    res = self.runtime.recognize_template(
+                exps = param.get("expected")
+                exp_list = exps if isinstance(exps, list) else [exps]
+                for exp in exp_list:
+                    res = self.runtime.recognize_ocr(
                         screen_png,
-                        tpl_path.read_bytes(),
-                        template_key=f"__sim_{node_name}.png",
                         roi=param.get("roi"),
-                        threshold=float(param.get("threshold", 0.7)),
+                        expected=exp,
+                        threshold=float(param.get("threshold", 0.3)),
+                    )
+                    if res.get("hit"):
+                        hit = True
+                        box = res.get("box") or [0, 0, 0, 0]
+                        best = (res.get("detail") or {}).get("best") or {}
+                        score = float(best.get("score", 0.0))
+                        break
+            elif reco_type in ("TemplateMatch", "FeatureMatch"):
+                tpl_ref = param.get("template", "")
+                tpl_list = tpl_ref if isinstance(tpl_ref, list) else ([tpl_ref] if tpl_ref else [])
+                gmask = bool(param.get("green_mask", False))
+                for t_i, tref in enumerate(tpl_list):
+                    tpl_path = img_root / str(tref)
+                    if not tpl_path.exists():
+                        continue
+                    if reco_type == "TemplateMatch":
+                        res = self.runtime.recognize_template(
+                            screen_png,
+                            tpl_path.read_bytes(),
+                            template_key=f"__sim_{node_name}_{t_i}.png",
+                            roi=param.get("roi"),
+                            threshold=float(param.get("threshold", 0.7)),
+                            green_mask=gmask,
+                        )
+                    else:
+                        res = self.runtime.recognize_feature(
+                            screen_png,
+                            tpl_path.read_bytes(),
+                            template_key=f"__simf_{node_name}_{t_i}.png",
+                            roi=param.get("roi"),
+                            count=int(param.get("count", 4)),
+                            green_mask=gmask,
+                        )
+                    if res.get("hit"):
+                        hit = True
+                        box = res.get("box") or [0, 0, 0, 0]
+                        best = (res.get("detail") or {}).get("best") or {}
+                        score = float(best.get("score", best.get("count", 1.0)))
+                        break
+            elif reco_type == "ColorMatch":
+                lows = param.get("lower") or []
+                ups = param.get("upper") or []
+                if lows and ups:
+                    l0 = lows[0] if isinstance(lows[0], list) else lows
+                    u0 = ups[0] if isinstance(ups[0], list) else ups
+                    res = self.runtime.recognize_color(
+                        screen_png,
+                        lower=l0,
+                        upper=u0,
+                        roi=param.get("roi"),
+                        count=int(param.get("count", 120)),
+                        method=int(param.get("method", 4)),
                     )
                     hit = bool(res.get("hit"))
                     box = res.get("box") or [0, 0, 0, 0]
                     best = (res.get("detail") or {}).get("best") or {}
-                    score = float(best.get("score", 0.0))
+                    score = float(best.get("count", 1.0 if hit else 0.0))
 
             if inverse:
                 hit = not hit

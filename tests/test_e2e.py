@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from studio.config import load_config
+from studio.doctor import run_doctor
 from studio.exporter import (
     export_for_m9a,
     export_for_maapcr,
@@ -143,11 +144,62 @@ def run_core_e2e(app: StudioApp, tmp_dir: Path) -> None:
     mg = app.merge_task_with_prev(sp["tasks"][1]["task_id"])
     assert len(mg["tasks"]) == 2
 
-    # 4. 实测：单子任务试跑（仅跑任务 1） + 全程弱网吞包「一条龙顺序串联」试跑（纯 MaaFW v5 [JumpBack]+max_hit=1）
+    # 3.5 实测借鉴生态工具的新能力：Doctor体检 / 绿幕去背 / 单步仅识别测图 / FeatureMatch / ColorMatch / 追加变体 / 断点续跑
+    doc_rep = run_doctor(app.config, app.runtime)
+    assert doc_rep["healthy"] is True, f"Doctor 体检未通过: {doc_rep}"
+
     sdir = app.store.session_dir(app.current_session_id)
     loaded_tasks = app.store.load_tasks(app.current_session_id)
     loaded_steps = app.store.load_steps(app.current_session_id)
+
+    # 3.5a 自动绿幕去背 (Auto-Green-Background) + 无损还原 + 再开启
+    gm_on = app.analyzer.toggle_green_mask_for_step(sdir, loaded_steps[0], enable=True)
+    assert gm_on["green_mask"] is True and gm_on["masked_ratio"] > 0.0
+    assert gm_on["probe"]["hit"] is True and gm_on["probe"]["score"] >= 0.85, f"绿幕复验失败: {gm_on}"
+    gm_off = app.analyzer.toggle_green_mask_for_step(sdir, loaded_steps[0], enable=False)
+    assert gm_off["green_mask"] is False
+    gm_on2 = app.analyzer.toggle_green_mask_for_step(sdir, loaded_steps[0], enable=True)
+    assert gm_on2["green_mask"] is True
+
+    # 3.5b 单步「仅识别」实时测图（含 FeatureMatch 与 ColorMatch 实测）
+    app.demo_controller.reset_state(simulate_lag=False, inject_popup=False)
+    home_png, _, _ = app.demo_controller.screencap()
+    probe_tm = app.analyzer.probe_step_on_image(sdir, loaded_steps[0], home_png)
+    assert probe_tm["hit"] is True and probe_tm["score"] >= 0.85
+
+    # 测试 FeatureMatch 测纯图标
+    loaded_steps[0].recognition_type = "FeatureMatch"
+    probe_fm = app.analyzer.probe_step_on_image(sdir, loaded_steps[0], home_png)
+    assert probe_fm["hit"] is True, f"FeatureMatch 测图失败: {probe_fm}"
+    loaded_steps[0].recognition_type = "TemplateMatch"
+
+    # 测试 ColorMatch 自动吸色（在临时拷贝步骤上测，不破坏原主步）
+    from studio.analyzer import AnalyzedStep
+    color_step = AnalyzedStep.from_dict(loaded_steps[0].to_dict())
+    cm_res = app.analyzer.sample_color_for_step(sdir, color_step, screen_png=home_png)
+    assert cm_res["probe"]["hit"] is True and color_step.recognition_type == "ColorMatch", f"ColorMatch 失败: {cm_res}"
+
+    # 3.5c 追加当前画面变体素材
+    var_res = app.analyzer.add_variant_from_live_screen(sdir, loaded_steps[0], home_png)
+    assert var_res["added_type"] == "template" and len(loaded_steps[0].extra_templates) == 1
+    app.store.save_steps(app.current_session_id, loaded_steps)
+    print(
+        f"[3.5/6] 生态增强全部实测通过: Doctor={doc_rep['passed']}/{doc_rep['total']}, "
+        f"GreenMask={gm_on2['probe']['score']}, FeatureMatch=OK, ColorMatch=OK, Variant={var_res['added_value']}"
+    )
+
+    # 4. 实测：断点续跑（从第2步直接跑）+ 单子任务试跑 + 全程弱网吞包「一条龙顺序串联」试跑
     opt = app.build_compile_options({"anti_lag_profile": "standard", "include_combo_task": True})
+
+    # 4.0 断点续跑测试：先手动点进 quests 页面，再从第 2 步「领取全部」续跑到「返回主页」
+    app.demo_controller.reset_state(simulate_lag=False, inject_popup=False)
+    app.demo_controller.click(1050, 585)  # 进入 quests
+    assert app.demo_controller.scene == "quests"
+    app.verifier.start_run(
+        app.demo_controller, sdir, loaded_steps, opt, tasks=loaded_tasks, start_step_id=loaded_steps[1].step_id
+    )
+    r_resume = wait_verify_done(app)
+    assert r_resume["status"] == "succeeded" and app.demo_controller.scene == "home", f"断点续跑失败: {r_resume}"
 
     # 4a. 单跑任务 1（结束时应点完「返回主页」回到 home）
     app.demo_controller.reset_state(simulate_lag=False, inject_popup=False)
@@ -172,6 +224,7 @@ def run_core_e2e(app: StudioApp, tmp_dir: Path) -> None:
     app.verifier.start_run(app.demo_controller, sdir, loaded_steps, opt_fast, tasks=loaded_tasks)
     r_stuck = wait_verify_done(app)
     assert r_stuck["status"] == "failed" and r_stuck["takeover_available"] is True
+    assert (sdir / "last_trace.json").exists() and (sdir / "last_failure_screen.png").exists(), "未生成结构化 Trace 与失败现场证据截图"
 
     patch = app.takeover_patch_click(640, 510)
     assert patch["guard_step"]["is_global_guard"] is True
@@ -213,6 +266,13 @@ def run_core_e2e(app: StudioApp, tmp_dir: Path) -> None:
     assert exp_pcr["conflict_avoided_from"] == 1
     assert exp_pcr["entry"] != "DailyBundle_All_Entry", "未自动避让已有冲突节点名！"
     assert len(exp_pcr["tasks"]) == 3  # 1条龙合集 + 2个独立子任务
+    assert len(exp_pcr["copied_images"]) >= 2, "变体模板图片应一并导出！"
+    # 验证生命周期字段排序与 green_mask + 多变体数组字段落地
+    pcr_doc = json.loads(Path(exp_pcr["task_file"]).read_text(encoding="utf-8"))
+    s1_node = next(v for k, v in pcr_doc.items() if isinstance(v, dict) and v.get("green_mask") is True)
+    assert isinstance(s1_node.get("template"), list) and len(s1_node["template"]) == 2
+    keys_order = list(s1_node.keys())
+    assert keys_order.index("recognition") < keys_order.index("action") < keys_order.index("timeout") < keys_order.index("next")
     validate_maapcr_project_tree(fake_maapcr)
 
     # 6b. MaaPCR 一任务一文件模式（到另一个干净临时 MaaPCR）

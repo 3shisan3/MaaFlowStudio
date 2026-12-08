@@ -13,7 +13,8 @@ description: 协助读取、体检、优化并集成 MaaFlowStudio 录制生成�
   - `meta.json`：任务名、抗卡顿档位、摘要统计
   - `steps.json`：自动识别出的所有步骤（含 `recognition_type`、`expected_text`、`template_file`、`roi`、`threshold`、`is_global_guard`、`merged_lag_clicks`、`warnings`）
   - `raw/step_XXX_pre.png` & `raw/step_XXX_post.png`：每一步操作前的干净截图与操作后稳定截图
-  - `templates/*.png`：自动抠出并通过原生 TemplateMatch 自检去重后的按钮素材图
+  - `templates/*.png`：自动抠出并通过原生 TemplateMatch 自检去重后的按钮素材图（原图备份在 `templates/_orig/`）
+  - `last_trace.json` & `last_failure_screen.png`：最近一次试跑的结构化复盘证据（节点命中分数、耗时、触发卡顿复点次数、失败节点与失败现场截图）
 - 导出产物目录：`MaaFlowStudio/exports/`
 
 ## 2. 接手处理标准流程

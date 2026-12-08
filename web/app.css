@@ -374,7 +374,29 @@ body {
 .badge.direct { background: rgba(245, 158, 11, .2); color: #fcd34d; }
 .badge.guard { background: rgba(245, 158, 11, .28); color: #fde68a; }
 .badge.score { background: rgba(34, 197, 94, .18); color: #86efac; }
+.badge.gmask { background: rgba(16, 185, 129, .24); color: #6ee7b7; }
+.badge.feat { background: rgba(6, 182, 212, .22); color: #67e8f9; }
+.badge.color { background: rgba(236, 72, 153, .22); color: #f9a8d4; }
+.badge.var { background: rgba(99, 102, 241, .24); color: #c7d2fe; }
 .badge.lag { background: rgba(239, 68, 68, .2); color: #fca5a5; }
+.adv-tools {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+.doctor-row {
+  padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel-2); display: flex; justify-content: space-between; gap: 10px; align-items: flex-start;
+}
+.trace-item {
+  padding: 6px 10px; border-left: 3px solid var(--primary); background: var(--panel-2);
+  border-radius: 6px; font-size: 12px; display: flex; justify-content: space-between; gap: 8px;
+}
+.trace-item.retry { border-left-color: #f59e0b; }
+.trace-item.fail { border-left-color: #ef4444; }
+.trace-item.ok { border-left-color: #22c55e; }
 .step-desc { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .step-warn { font-size: 11px; color: #fbbf24; }
 

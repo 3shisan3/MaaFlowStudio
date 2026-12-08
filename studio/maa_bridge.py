@@ -487,8 +487,9 @@ class MaaRuntime:
         template_key: str = "__probe_tpl.png",
         roi: list[int] | None = None,
         threshold: float = 0.5,
+        green_mask: bool = False,
     ) -> dict[str, Any]:
-        """在给定截图上用 MaaFramework 原生 TemplateMatch 反向自检模板图。"""
+        """在给定截图上用 MaaFramework 原生 TemplateMatch 反向自检模板图（支持 green_mask）。"""
         if not self.available:
             return {"hit": False, "error": "MaaFramework 未就绪", "box": [0, 0, 0, 0], "detail": {}}
         fw = self.fw
@@ -498,6 +499,8 @@ class MaaRuntime:
             "threshold": threshold,
             "order_by": "Score",
         }
+        if green_mask:
+            param["green_mask"] = True
         if roi:
             param["roi"] = [int(v) for v in roi]
 
@@ -521,6 +524,90 @@ class MaaRuntime:
             finally:
                 fw.MaaImageBufferDestroy(sb)
                 fw.MaaImageBufferDestroy(tb)
+
+    def recognize_feature(
+        self,
+        screen_png: bytes,
+        template_png: bytes,
+        template_key: str = "__probe_feat.png",
+        roi: list[int] | None = None,
+        count: int = 4,
+        green_mask: bool = False,
+    ) -> dict[str, Any]:
+        """在给定截图上运行 MaaFramework 原生 FeatureMatch（抗缩放/流光特效）。"""
+        if not self.available:
+            return {"hit": False, "error": "MaaFramework 未就绪", "box": [0, 0, 0, 0], "detail": {}}
+        fw = self.fw
+        assert fw is not None
+        param: dict[str, Any] = {
+            "template": template_key,
+            "count": max(2, int(count)),
+            "order_by": "Score",
+        }
+        if green_mask:
+            param["green_mask"] = True
+        if roi:
+            param["roi"] = [int(v) for v in roi]
+
+        with self._reco_lock:
+            sb = fw.MaaImageBufferCreate()
+            tb = fw.MaaImageBufferCreate()
+            try:
+                if not fw.MaaImageBufferSetEncoded(sb, screen_png, len(screen_png)):
+                    return {"hit": False, "error": "截图解码失败", "box": [0, 0, 0, 0], "detail": {}}
+                if not fw.MaaImageBufferSetEncoded(tb, template_png, len(template_png)):
+                    return {"hit": False, "error": "模板解码失败", "box": [0, 0, 0, 0], "detail": {}}
+                fw.MaaResourceOverrideImage(self._reco_res, template_key.encode("utf-8"), tb)
+                tid = fw.MaaTaskerPostRecognition(
+                    self._reco_tasker,
+                    b"FeatureMatch",
+                    json.dumps(param, ensure_ascii=False).encode("utf-8"),
+                    sb,
+                )
+                fw.MaaTaskerWait(self._reco_tasker, tid)
+                return self._parse_first_reco_detail(self._reco_tasker, tid)
+            finally:
+                fw.MaaImageBufferDestroy(sb)
+                fw.MaaImageBufferDestroy(tb)
+
+    def recognize_color(
+        self,
+        screen_png: bytes,
+        lower: list[int],
+        upper: list[int],
+        roi: list[int] | None = None,
+        count: int = 120,
+        method: int = 4,
+    ) -> dict[str, Any]:
+        """在给定截图上运行 MaaFramework 原生 ColorMatch（默认 method=4 即 RGB）。"""
+        if not self.available:
+            return {"hit": False, "error": "MaaFramework 未就绪", "box": [0, 0, 0, 0], "detail": {}}
+        fw = self.fw
+        assert fw is not None
+        param: dict[str, Any] = {
+            "method": int(method),
+            "lower": [[int(v) for v in lower]],
+            "upper": [[int(v) for v in upper]],
+            "count": max(10, int(count)),
+        }
+        if roi:
+            param["roi"] = [int(v) for v in roi]
+
+        with self._reco_lock:
+            sb = fw.MaaImageBufferCreate()
+            try:
+                if not fw.MaaImageBufferSetEncoded(sb, screen_png, len(screen_png)):
+                    return {"hit": False, "error": "截图解码失败", "box": [0, 0, 0, 0], "detail": {}}
+                tid = fw.MaaTaskerPostRecognition(
+                    self._reco_tasker,
+                    b"ColorMatch",
+                    json.dumps(param, ensure_ascii=False).encode("utf-8"),
+                    sb,
+                )
+                fw.MaaTaskerWait(self._reco_tasker, tid)
+                return self._parse_first_reco_detail(self._reco_tasker, tid)
+            finally:
+                fw.MaaImageBufferDestroy(sb)
 
     def close(self) -> None:
         if not self.available or self.fw is None:

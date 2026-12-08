@@ -21,6 +21,8 @@
     liveImg: new Image(),
     inspectImg: new Image(),
     ripples: [],
+    probeOverlay: null, // { until, hit, box, roi, score, algorithm, all_boxes }
+    lastTraceDoc: null,
     dragStart: null,
     dragCurrent: null,
     dragTime: 0,
@@ -269,6 +271,39 @@
       ctx.stroke();
       ctx.restore();
     });
+
+    // 单步「仅识别」实时测图叠框（借鉴 MaaDebugger / MPE）
+    if (state.probeOverlay && now < state.probeOverlay.until) {
+      const po = state.probeOverlay;
+      ctx.save();
+      if (po.roi && po.roi.length === 4) {
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([8, 5]);
+        ctx.strokeRect(po.roi[0], po.roi[1], po.roi[2], po.roi[3]);
+        ctx.setLineDash([]);
+      }
+      (po.all_boxes || []).forEach((it) => {
+        if (it.box && it.box.length === 4) {
+          ctx.strokeStyle = "rgba(250, 204, 21, 0.7)";
+          ctx.lineWidth = 2;
+          ctx.strokeRect(it.box[0], it.box[1], it.box[2], it.box[3]);
+        }
+      });
+      if (po.hit && po.box && po.box.length === 4 && po.box[2] > 0) {
+        ctx.strokeStyle = "#22c55e";
+        ctx.fillStyle = "rgba(34, 197, 94, 0.22)";
+        ctx.lineWidth = 4;
+        ctx.fillRect(po.box[0], po.box[1], po.box[2], po.box[3]);
+        ctx.strokeRect(po.box[0], po.box[1], po.box[2], po.box[3]);
+        ctx.fillStyle = "#16a34a";
+        ctx.fillRect(po.box[0], Math.max(0, po.box[1] - 26), 195, 24);
+        ctx.fillStyle = "#fff";
+        ctx.font = "bold 14px sans-serif";
+        ctx.fillText(`✔ ${po.algorithm} 分:${po.score} (${po.elapsed_ms}ms)`, po.box[0] + 6, Math.max(17, po.box[1] - 8));
+      }
+      ctx.restore();
+    }
   }
 
   function eventToCanvasXY(e) {
@@ -679,6 +714,10 @@
           ? `<span class="badge ocr">🔤 OCR: ${escapeHtml(st.expected_text)}</span>`
           : st.recognition_type === "TemplateMatch"
           ? `<span class="badge tpl">🖼️ 图标模板</span>`
+          : st.recognition_type === "FeatureMatch"
+          ? `<span class="badge feat">✨ 特征匹配</span>`
+          : st.recognition_type === "ColorMatch"
+          ? `<span class="badge color">🎨 颜色匹配</span>`
           : `<span class="badge direct">🎯 坐标 ${st.action_type}</span>`;
 
       const thumbHtml = st.template_file
@@ -686,11 +725,17 @@
         : "";
 
       const scoreHtml = st.confidence ? `<span class="badge score">${Math.round(st.confidence * 100)}%</span>` : "";
+      const gmaskHtml = st.green_mask ? `<span class="badge gmask">🟢 绿幕去背</span>` : "";
+      const varCnt = (st.extra_templates?.length || 0) + (st.extra_expected_texts?.length || 0);
+      const varHtml = varCnt ? `<span class="badge var">+${varCnt}变体</span>` : "";
       const guardHtml = st.is_global_guard ? `<span class="badge guard">🛡️ 全局容错 [JumpBack]</span>` : "";
       const lagHtml = st.merged_lag_clicks ? `<span class="badge lag">已折叠${st.merged_lag_clicks}次卡顿复点</span>` : "";
       const warnHtml = (st.warnings || []).map((w) => `<div class="step-warn">⚠ ${escapeHtml(w)}</div>`).join("");
       const splitBtnHtml = !st.is_global_guard && posInGroup > 0
-        ? `<button class="mini-btn btn-split-here" title="将此步及后续拆成独立的新任务项">✂️ 从此步拆新任务</button>`
+        ? `<button class="mini-btn btn-split-here" title="将此步及后续拆成独立的新任务项">✂️ 拆新任务</button>`
+        : "";
+      const resumeBtnHtml = !st.is_global_guard
+        ? `<button class="mini-btn btn-resume-here" title="从此步开始继续试跑后续步骤" ${!state.connected || state.verifying ? "disabled" : ""}>▶ 从此续跑</button>`
         : "";
 
       card.innerHTML = `
@@ -702,16 +747,18 @@
         <div class="step-mid">
           ${thumbHtml}
           <div class="step-info">
-            <div class="badges">${recoBadge}${scoreHtml}${guardHtml}${lagHtml}</div>
+            <div class="badges">${recoBadge}${scoreHtml}${gmaskHtml}${varHtml}${guardHtml}${lagHtml}</div>
             <div class="step-desc" title="${escapeHtml(st.desc)}">${escapeHtml(st.desc || `${st.action_type} (${st.click_x}, ${st.click_y})`)}</div>
             ${warnHtml}
           </div>
         </div>
         <div class="step-actions">
           <div class="step-btn-group">
+            <button class="mini-btn btn-probe" title="仅识别不点击：立刻测试当前实况画面能否命中及分数">🎯 测画面</button>
             <button class="mini-btn btn-inspect">👁️ 截图/重裁</button>
+            ${resumeBtnHtml}
             ${splitBtnHtml}
-            <button class="mini-btn btn-guard ${st.is_global_guard ? "active" : ""}">${st.is_global_guard ? "取消容错" : "设为弹窗容错"}</button>
+            <button class="mini-btn btn-guard ${st.is_global_guard ? "active" : ""}">${st.is_global_guard ? "取消容错" : "设为容错"}</button>
             <button class="mini-btn btn-adv">微调</button>
           </div>
           <div class="step-btn-group">
@@ -725,6 +772,8 @@
             <select class="input adv-reco">
               <option value="OCR" ${st.recognition_type === "OCR" ? "selected" : ""}>OCR 文字</option>
               <option value="TemplateMatch" ${st.recognition_type === "TemplateMatch" ? "selected" : ""}>TemplateMatch 图标</option>
+              <option value="FeatureMatch" ${st.recognition_type === "FeatureMatch" ? "selected" : ""}>FeatureMatch 特征(抗流光)</option>
+              <option value="ColorMatch" ${st.recognition_type === "ColorMatch" ? "selected" : ""}>ColorMatch 颜色(开关/红点)</option>
               <option value="DirectHit" ${st.recognition_type === "DirectHit" ? "selected" : ""}>DirectHit 坐标</option>
             </select>
           </label>
@@ -737,6 +786,11 @@
           <label>后置等待 (ms)
             <input class="input adv-delay" type="number" step="100" min="200" max="10000" value="${st.post_delay_ms || 1000}" />
           </label>
+          <div class="adv-tools">
+            <button class="mini-btn btn-gmask ${st.green_mask ? "active" : ""}">${st.green_mask ? "♻️ 还原原图(关绿幕)" : "🟢 一键绿幕去背"}</button>
+            <button class="mini-btn btn-sample-color">🎨 一键吸色转 ColorMatch</button>
+            <button class="mini-btn btn-add-variant" title="当游戏换服/换皮肤时，从当前实况画面追加一个兼容变体">➕ 追加当前画面变体</button>
+          </div>
         </div>
       `;
 
@@ -749,7 +803,84 @@
         st.name = e.target.value.trim() || st.name;
         saveStepsQuiet();
       };
+      card.querySelector(".btn-probe").onclick = async () => {
+        try {
+          const res = await api("/api/steps/probe", "POST", { step_id: st.step_id, use_live: state.connected && !state.inspectStepId });
+          const p = res.probe;
+          state.probeOverlay = { ...p, until: performance.now() + 4500 };
+          drawCanvas();
+          if (p.hit) {
+            addLog(`🎯 测图命中「${st.name}」[${p.algorithm}] 分=${p.score} 耗时=${p.elapsed_ms}ms 框=${JSON.stringify(p.box)}`, "ok");
+            toast(`✔ 命中！分=${p.score} (${p.elapsed_ms}ms)`);
+          } else {
+            addLog(`🎯 测图未命中「${st.name}」[${p.algorithm}] 耗时=${p.elapsed_ms}ms ${p.error || ""}`, "warn");
+            toast(`✖ 当前画面未命中 (${p.algorithm})`);
+          }
+        } catch (err) {
+          toast(err.message);
+        }
+      };
       card.querySelector(".btn-inspect").onclick = () => enterInspectMode(st);
+      const resumeBtn = card.querySelector(".btn-resume-here");
+      if (resumeBtn) {
+        resumeBtn.onclick = async () => {
+          try {
+            exitInspectMode();
+            state.takeoverMode = false;
+            state.stepRunState = {};
+            renderSteps();
+            await api("/api/verify/start", "POST", {
+              anti_lag_profile: $("selectAntiLag").value,
+              start_step_id: st.step_id,
+            });
+            state.verifying = true;
+            updateControlsUI();
+            addLog(`▶ 从步骤「${st.name}」开始续跑后续流程...`, "warn");
+          } catch (err) {
+            toast(err.message);
+          }
+        };
+      }
+      card.querySelector(".btn-gmask").onclick = async () => {
+        try {
+          const enable = !st.green_mask;
+          const res = await api("/api/steps/green_mask", "POST", { step_id: st.step_id, enable });
+          state.steps = res.steps;
+          renderSteps();
+          const sc = res.probe?.score ?? "";
+          addLog(
+            enable
+              ? `🟢 已为「${st.name}」开启自动绿幕去背 (涂绿 ${Math.round((res.masked_ratio || 0) * 100)}%，复验分 ${sc})`
+              : `♻️ 已还原「${st.name}」原始模板图`,
+            "ok"
+          );
+          toast(enable ? `已开启绿幕去背 (复验分 ${sc})` : "已还原原图");
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+      card.querySelector(".btn-sample-color").onclick = async () => {
+        try {
+          const res = await api("/api/steps/sample_color", "POST", { step_id: st.step_id, use_live: false });
+          state.steps = res.steps;
+          renderSteps();
+          addLog(`🎨 已自动采样「${st.name}」主色并切换为 ColorMatch (命中=${res.probe?.hit})`, "ok");
+          toast("已自动取色并切换为 ColorMatch！");
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+      card.querySelector(".btn-add-variant").onclick = async () => {
+        try {
+          const res = await api("/api/steps/add_variant", "POST", { step_id: st.step_id });
+          state.steps = res.steps;
+          renderSteps();
+          addLog(`➕ 已为「${st.name}」追加变体 (${res.added_type}: ${res.added_value})`, "ok");
+          toast(`已追加变体：${res.added_value}`);
+        } catch (err) {
+          toast(err.message);
+        }
+      };
       const splitBtn = card.querySelector(".btn-split-here");
       if (splitBtn) {
         splitBtn.onclick = async () => {
@@ -1215,6 +1346,79 @@
     btn.onclick = () => $(btn.dataset.close).classList.add("hidden");
   });
   $("btnClearLog").onclick = () => { $("logBody").innerHTML = ""; };
+
+  // 体检 Doctor 弹窗
+  async function openDoctor() {
+    $("modalDoctor").classList.remove("hidden");
+    $("doctorBody").innerHTML = "正在检测环境...";
+    try {
+      const rep = await api("/api/doctor");
+      $("doctorBody").innerHTML = `
+        <div style="font-size:13px;font-weight:700;color:${rep.healthy ? "#86efac" : "#fca5a5"}">
+          ${rep.healthy ? "✅ 核心环境全部健康就绪" : "⚠️ 发现异常项，请按下方建议处理"}（通过 ${rep.passed}/${rep.total}）
+        </div>
+        ${(rep.checks || []).map((c) => `
+          <div class="doctor-row">
+            <div>
+              <strong>${c.ok ? "✅" : "❌"} ${escapeHtml(c.name)}</strong>
+              <div style="font-size:11.5px;color:#93a8cc;margin-top:2px">${escapeHtml(c.detail)}</div>
+              ${c.fix ? `<div style="font-size:11.5px;color:#fcd34d;margin-top:2px">建议：${escapeHtml(c.fix)}</div>` : ""}
+            </div>
+          </div>
+        `).join("")}
+      `;
+    } catch (err) {
+      $("doctorBody").textContent = err.message;
+    }
+  }
+  $("btnDoctor").onclick = openDoctor;
+  $("runtimeChip").onclick = openDoctor;
+
+  // 试跑复盘 Trace 弹窗（借鉴 MaaTrace / MaaLogAnalyzer / MaaEvidenceKit）
+  $("btnShowTrace").onclick = async () => {
+    $("modalTrace").classList.remove("hidden");
+    const body = $("traceBody");
+    try {
+      const tr = await api("/api/trace");
+      state.lastTraceDoc = tr;
+      if (tr.empty) {
+        body.innerHTML = `<div style="color:#8ea0c2">当前工程尚无试跑复盘记录，请先点击「▶ 一键试跑验证」。</div>`;
+        return;
+      }
+      const sid = encodeURIComponent(state.status?.session?.session_id || "");
+      const failImgHtml = tr.failure_screen
+        ? `<div><div style="font-size:12px;color:#fca5a5;margin-bottom:4px">失败现场截图证据：</div><img src="/api/session/file/${encodeURIComponent(tr.failure_screen)}?sid=${sid}&t=${Date.now()}" style="max-width:100%;border-radius:8px;border:1px solid #ef4444" /></div>`
+        : "";
+      const evHtml = (tr.events || [])
+        .filter((e) => e.msg === "Node.Recognition.Succeeded" || e.msg === "Node.PipelineNode.Failed")
+        .map((e) => {
+          const cls = e.msg === "Node.PipelineNode.Failed" ? "fail" : (e.is_retry ? "retry" : "ok");
+          const tag = e.msg === "Node.PipelineNode.Failed" ? "✖ 超时失败" : (e.is_retry ? "⚡ 触发复点" : (e.is_jumpback ? "🛡️ 弹窗/调度" : "✔ 识别命中"));
+          const sc = e.detail?.score !== undefined ? `分=${e.detail.score}` : "";
+          return `<div class="trace-item ${cls}"><span><strong>${tag}</strong> · ${escapeHtml(e.node)} ${sc}</span><span style="color:#8ea0c2">${e.ts}s</span></div>`;
+        })
+        .join("");
+      body.innerHTML = `
+        <div class="summary-bar">
+          <span>状态: <strong>${escapeHtml(tr.status)}</strong></span>
+          <span>耗时: <strong>${tr.elapsed_sec}s</strong></span>
+          <span>卡顿复点: <strong>${tr.retry_count}</strong> 次</span>
+          <span>弹窗拦截: <strong>${tr.guard_hits || 0}</strong> 次</span>
+          <span>入口: <code>${escapeHtml(tr.entry)}</code></span>
+        </div>
+        ${tr.error ? `<div style="color:#fca5a5;font-size:12px">原因：${escapeHtml(tr.error)}</div>` : ""}
+        ${failImgHtml}
+        <div style="display:flex;flex-direction:column;gap:5px;max-height:46vh;overflow-y:auto">${evHtml || "<div style='color:#8ea0c2'>无识别事件</div>"}</div>
+      `;
+    } catch (err) {
+      body.textContent = err.message;
+    }
+  };
+  $("btnCopyTrace").onclick = async () => {
+    if (!state.lastTraceDoc) return;
+    await navigator.clipboard.writeText(JSON.stringify(state.lastTraceDoc, null, 2));
+    toast("已复制结构化诊断证据 JSON，可直接发给 AI 排障！");
+  };
 
   // =========================================================================
   // SSE 实时事件流

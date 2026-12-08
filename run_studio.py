@@ -11,6 +11,8 @@ import webbrowser
 from pathlib import Path
 
 from studio.config import load_config
+from studio.doctor import run_doctor
+from studio.maa_bridge import MaaRuntime
 from studio.server import StudioApp, create_server
 
 
@@ -21,6 +23,7 @@ def main() -> int:
     parser.add_argument("--maafw", default="", help="手动指定 MaaFramework DLL 目录")
     parser.add_argument("--ocr", default="", help="手动指定 PaddleOCR 模型目录")
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+    parser.add_argument("--doctor", action="store_true", help="一键执行环境健康体检并退出")
     args = parser.parse_args()
 
     cfg = load_config()
@@ -32,6 +35,18 @@ def main() -> int:
         cfg.maafw_dir = str(Path(args.maafw).resolve())
     if args.ocr:
         cfg.ocr_model_dir = str(Path(args.ocr).resolve())
+
+    if args.doctor:
+        rt = MaaRuntime(cfg.maafw_dir, cfg.ocr_model_dir)
+        report = run_doctor(cfg, rt)
+        rt.close()
+        print(f"=== MaaFlowStudio 环境体检 ({report['passed']}/{report['total']}) ===")
+        for c in report["checks"]:
+            mark = "OK  " if c["ok"] else "FAIL"
+            print(f"  [{mark}] {c['name']}: {c['detail']}")
+            if c.get("fix"):
+                print(f"         建议: {c['fix']}")
+        return 0 if report["healthy"] else 1
 
     app = StudioApp(cfg)
     server = create_server(app, cfg.host, cfg.port)

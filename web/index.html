@@ -25,7 +25,8 @@
     </div>
 
     <div class="topbar-actions">
-      <span class="status-chip" id="runtimeChip">内核检测中...</span>
+      <span class="status-chip" id="runtimeChip" style="cursor:pointer" title="点击进行一键环境体检">内核检测中...</span>
+      <button class="btn ghost" id="btnDoctor">🩺 体检</button>
       <button class="btn ghost" id="btnHistory">历史工程</button>
       <button class="btn ghost" id="btnSettings">⚙️ 设置 / AI</button>
     </div>
@@ -121,7 +122,10 @@
       <div class="log-strip">
         <div class="log-header">
           <span>实时动态日志</span>
-          <button class="btn-link" id="btnClearLog">清空</button>
+          <div style="display:flex;gap:10px">
+            <button class="btn-link" id="btnShowTrace">📊 试跑复盘 / 证据</button>
+            <button class="btn-link" id="btnClearLog">清空</button>
+          </div>
         </div>
         <div class="log-body" id="logBody">
           <div class="log-line muted">欢迎使用 MaaFlowStudio！连接游戏后点击「开始录制」即可自动采集素材与步骤。</div>
@@ -338,6 +342,31 @@
       <div class="modal-body">
         <pre class="code-box" id="jsonPreviewCode"></pre>
       </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：环境体检 Doctor -->
+  <div class="modal-mask hidden" id="modalDoctor">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>🩺 一键环境与工程健康体检</h3>
+        <button class="btn-icon" data-close="modalDoctor">✕</button>
+      </div>
+      <div class="modal-body" id="doctorBody">检测中...</div>
+    </div>
+  </div>
+
+  <!-- 弹窗：试跑复盘 Trace & 诊断证据 -->
+  <div class="modal-mask hidden" id="modalTrace">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <h3>📊 试跑复盘时间轴 & 诊断证据</h3>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button class="btn small" id="btnCopyTrace">📋 复制证据给 AI 排障</button>
+          <button class="btn-icon" data-close="modalTrace">✕</button>
+        </div>
+      </div>
+      <div class="modal-body" id="traceBody"></div>
     </div>
   </div>
 

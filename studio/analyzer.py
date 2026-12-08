@@ -14,6 +14,8 @@ import base64
 import json
 import math
 import re
+import shutil
+import time
 import urllib.request
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -23,6 +25,7 @@ from PIL import Image
 
 from .config import StudioConfig
 from .image_ops import (
+    apply_auto_green_mask,
     box_iou,
     changed_pixel_ratio,
     clamp_box,
@@ -35,6 +38,7 @@ from .image_ops import (
     image_to_png,
     local_texture_score,
     png_to_image,
+    sample_dominant_color_range,
 )
 from .maa_bridge import MaaRuntime
 from .recorder import RawActionEvent
@@ -104,9 +108,16 @@ class AnalyzedStep:
     enabled: bool = True
     is_global_guard: bool = False  # 标记为全局弹窗/重连容错节点（以 [JumpBack] 挂载）
     action_type: str = "Click"  # Click | LongPress | Swipe | ClickKey | Scroll
-    recognition_type: str = "TemplateMatch"  # OCR | TemplateMatch | DirectHit
+    recognition_type: str = "TemplateMatch"  # OCR | TemplateMatch | FeatureMatch | ColorMatch | DirectHit
     expected_text: str = ""
+    extra_expected_texts: list[str] = field(default_factory=list)
     template_file: str = ""  # 相对 session/templates/ 的文件名，如 btn_001.png
+    extra_templates: list[str] = field(default_factory=list)
+    green_mask: bool = False
+    color_lower: list[int] = field(default_factory=list)
+    color_upper: list[int] = field(default_factory=list)
+    color_count: int = 120
+    feature_count: int = 4
     template_box: list[int] = field(default_factory=list)  # [x, y, w, h]
     roi: list[int] = field(default_factory=list)  # [x, y, w, h]
     threshold: float = 0.8
@@ -392,10 +403,247 @@ class AutoFlowAnalyzer:
         step.confidence = round(score, 3)
         step.uniqueness_gap = round(gap, 3)
         step.threshold = 0.8 if gap >= 0.15 else 0.85
+        step.green_mask = False
         step.warnings = []
         if score < 0.8:
             step.warnings.append(f"自检匹配分偏低 ({score:.2f})，建议扩大框选特征")
         return step
+
+    def probe_step_on_image(
+        self,
+        session_dir: Path,
+        step: AnalyzedStep,
+        screen_png: bytes,
+    ) -> dict[str, Any]:
+        """借鉴 MPE/MaaDebugger：单步「仅识别不点击」实时测图，返回命中分数、耗时与候选框。"""
+        t0 = time.monotonic()
+        reco = step.recognition_type or "DirectHit"
+        roi = step.roi if (step.roi and len(step.roi) == 4) else None
+        templates_dir = session_dir / "templates"
+
+        res: dict[str, Any] = {"hit": False, "algorithm": reco, "box": [0, 0, 0, 0], "detail": {}}
+        if reco == "DirectHit":
+            res = {"hit": True, "algorithm": "DirectHit", "box": [step.click_x, step.click_y, 1, 1], "detail": {"best": {"score": 1.0}}}
+        elif reco == "OCR":
+            candidates = [step.expected_text, *(step.extra_expected_texts or [])]
+            candidates = [c for c in candidates if c]
+            best_res = None
+            for exp in (candidates or [None]):
+                r = self.runtime.recognize_ocr(screen_png, roi=roi, expected=exp, threshold=max(0.25, float(step.threshold or 0.3)))
+                if r.get("hit"):
+                    best_res = r
+                    break
+                if best_res is None:
+                    best_res = r
+            res = best_res or res
+        elif reco == "TemplateMatch":
+            tpls = [step.template_file, *(step.extra_templates or [])]
+            tpls = [t for t in tpls if t and (templates_dir / t).exists()]
+            best_res = None
+            best_sc = -1.0
+            for idx, tf in enumerate(tpls):
+                r = self.runtime.recognize_template(
+                    screen_png,
+                    (templates_dir / tf).read_bytes(),
+                    template_key=f"__liveprobe_{step.step_id}_{idx}.png",
+                    roi=roi,
+                    threshold=float(step.threshold or 0.7),
+                    green_mask=bool(step.green_mask),
+                )
+                sc = float(((r.get("detail") or {}).get("best") or {}).get("score", 0.0))
+                if r.get("hit") and sc > best_sc:
+                    best_sc = sc
+                    best_res = r
+                elif best_res is None:
+                    best_res = r
+            res = best_res or res
+        elif reco == "FeatureMatch":
+            tpls = [step.template_file, *(step.extra_templates or [])]
+            tpls = [t for t in tpls if t and (templates_dir / t).exists()]
+            for idx, tf in enumerate(tpls):
+                r = self.runtime.recognize_feature(
+                    screen_png,
+                    (templates_dir / tf).read_bytes(),
+                    template_key=f"__livefeat_{step.step_id}_{idx}.png",
+                    roi=roi,
+                    count=int(step.feature_count or 4),
+                    green_mask=bool(step.green_mask),
+                )
+                res = r
+                if r.get("hit"):
+                    break
+        elif reco == "ColorMatch":
+            if len(step.color_lower) == 3 and len(step.color_upper) == 3:
+                res = self.runtime.recognize_color(
+                    screen_png,
+                    lower=step.color_lower,
+                    upper=step.color_upper,
+                    roi=roi,
+                    count=int(step.color_count or 120),
+                )
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        det = res.get("detail") or {}
+        best = det.get("best") or {}
+        score = float(best.get("score", best.get("count", 1.0 if res.get("hit") else 0.0)))
+        all_items = det.get("all") or []
+        return {
+            "step_id": step.step_id,
+            "step_name": step.name,
+            "hit": bool(res.get("hit")),
+            "algorithm": reco,
+            "score": round(score, 3),
+            "box": res.get("box") or [0, 0, 0, 0],
+            "roi": roi or [],
+            "elapsed_ms": elapsed_ms,
+            "candidates_count": len(all_items),
+            "all_boxes": [
+                {"box": x.get("box"), "score": x.get("score", x.get("count", 0)), "text": x.get("text", "")}
+                for x in all_items[:8]
+                if isinstance(x, dict)
+            ],
+            "error": res.get("error", ""),
+        }
+
+    def toggle_green_mask_for_step(
+        self,
+        session_dir: Path,
+        step: AnalyzedStep,
+        enable: bool = True,
+        tolerance: int = 38,
+    ) -> dict[str, Any]:
+        """借鉴 Auto-Green-Background：一键给纯图标模板涂纯绿去背（支持无损还原原图）。"""
+        if not step.template_file:
+            raise ValueError("该步骤没有图标模板图，请先截图/框选素材")
+        tpl_dir = session_dir / "templates"
+        orig_dir = tpl_dir / "_orig"
+        orig_dir.mkdir(parents=True, exist_ok=True)
+        tpl_path = tpl_dir / step.template_file
+        orig_path = orig_dir / step.template_file
+        if not tpl_path.exists():
+            raise FileNotFoundError(f"找不到模板文件: {step.template_file}")
+
+        if not orig_path.exists():
+            shutil.copy2(tpl_path, orig_path)
+
+        masked_ratio = 0.0
+        if enable:
+            orig_img = Image.open(orig_path).convert("RGB")
+            masked_img, masked_ratio = apply_auto_green_mask(orig_img, tolerance=tolerance)
+            if masked_ratio <= 0.0:
+                raise RuntimeError("该图标前景与四周边缘颜色过于接近，自动绿幕已安全中止以保护原图")
+            tpl_path.write_bytes(image_to_png(masked_img))
+            step.green_mask = True
+            if step.recognition_type not in ("TemplateMatch", "FeatureMatch"):
+                step.recognition_type = "TemplateMatch"
+        else:
+            shutil.copy2(orig_path, tpl_path)
+            step.green_mask = False
+
+        # 用原始 pre_frame 反向验分
+        probe = {}
+        pre_path = session_dir / step.pre_frame_file if step.pre_frame_file else None
+        if pre_path and pre_path.exists():
+            probe = self.probe_step_on_image(session_dir, step, pre_path.read_bytes())
+            if probe.get("hit"):
+                step.confidence = round(float(probe.get("score", step.confidence)), 3)
+
+        return {
+            "step": step.to_dict(),
+            "green_mask": step.green_mask,
+            "masked_ratio": masked_ratio,
+            "probe": probe,
+        }
+
+    def sample_color_for_step(
+        self,
+        session_dir: Path,
+        step: AnalyzedStep,
+        screen_png: bytes | None = None,
+    ) -> dict[str, Any]:
+        """借鉴 MFAToolsPlus：自动采样点击位置主色区间并切换为原生 ColorMatch。"""
+        if screen_png is None:
+            pre_path = session_dir / step.pre_frame_file if step.pre_frame_file else None
+            if not pre_path or not pre_path.exists():
+                raise FileNotFoundError("缺少截图，无法取色")
+            screen_png = pre_path.read_bytes()
+
+        img = png_to_image(screen_png)
+        w, h = img.size
+        box = step.template_box if (step.template_box and len(step.template_box) == 4) else [
+            max(0, step.click_x - 24),
+            max(0, step.click_y - 20),
+            48,
+            40,
+        ]
+        lower, upper, count = sample_dominant_color_range(img, box)
+        roi = expand_roi(box, w, h, pad_x=24, pad_y=20)
+
+        step.recognition_type = "ColorMatch"
+        step.color_lower = lower
+        step.color_upper = upper
+        step.color_count = count
+        step.roi = roi
+        probe = self.probe_step_on_image(session_dir, step, screen_png)
+        if probe.get("hit"):
+            step.confidence = 0.95
+            step.desc = f"颜色匹配 RGB {lower}~{upper} (最小像素 {count}，命中 {int(probe.get('score', count))})"
+        return {"step": step.to_dict(), "probe": probe}
+
+    def add_variant_from_live_screen(
+        self,
+        session_dir: Path,
+        step: AnalyzedStep,
+        live_png: bytes,
+    ) -> dict[str, Any]:
+        """借鉴 MaaOWM / 跨服换肤需求：一键从当前实况画面追加多服文字或新样式模板变体。"""
+        live_img = png_to_image(live_png)
+        w, h = live_img.size
+        roi = step.roi if (step.roi and len(step.roi) == 4) else None
+
+        if step.recognition_type == "OCR":
+            res = self.runtime.recognize_ocr(live_png, roi=roi, threshold=0.35)
+            items = (res.get("detail") or {}).get("all") or []
+            added_text = ""
+            for it in items:
+                txt = str(it.get("text", "")).strip()
+                if is_stable_ui_text(txt) and txt != step.expected_text and txt not in step.extra_expected_texts:
+                    added_text = txt
+                    break
+            if not added_text:
+                raise RuntimeError("当前画面该区域未识别到新的差异文字（可能与原文字完全相同或无稳定文字）")
+            step.extra_expected_texts.append(added_text)
+            return {"step": step.to_dict(), "added_type": "ocr", "added_value": added_text}
+
+        # 图标类步骤：按原框位置从当前实况画面裁出新变体图
+        tpl_dir = session_dir / "templates"
+        tpl_dir.mkdir(parents=True, exist_ok=True)
+        box = step.template_box if (step.template_box and len(step.template_box) == 4) else [
+            max(0, step.click_x - 45),
+            max(0, step.click_y - 35),
+            90,
+            70,
+        ]
+        x1, y1, x2, y2 = clamp_box(box[0], box[1], box[0] + box[2], box[1] + box[3], w, h)
+        crop_img = live_img.crop((x1, y1, x2, y2))
+        if step.green_mask:
+            crop_img, _ = apply_auto_green_mask(crop_img)
+
+        stem = Path(step.template_file).stem if step.template_file else step.step_id
+        v_idx = len(step.extra_templates) + 2
+        v_name = f"{stem}_v{v_idx}.png"
+        while (tpl_dir / v_name).exists():
+            v_idx += 1
+            v_name = f"{stem}_v{v_idx}.png"
+        (tpl_dir / v_name).write_bytes(image_to_png(crop_img))
+        if not step.template_file:
+            step.template_file = v_name
+            step.recognition_type = "TemplateMatch"
+        else:
+            step.extra_templates.append(v_name)
+
+        probe = self.probe_step_on_image(session_dir, step, live_png)
+        return {"step": step.to_dict(), "added_type": "template", "added_value": v_name, "probe": probe}
 
     def _deduplicate_lag_clicks(
         self, session_dir: Path, raw_events: list[RawActionEvent]

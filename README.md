@@ -25,6 +25,11 @@
 - **无缝对接现有与新建 MaaFramework 项目**：
   - 自动探测目标项目结构（`MaaPCR` / `M9A` / 通用 MaaFramework 项目），**自动扫描已有全部节点名避让冲突**，自动备份并注册 `interface.json`，导出 MaaPCR 时支持直接调用官方 `verify_pipeline.py` 校验；
   - 支持一键立项生成**全新游戏的独立可运行项目**（自带 `interface.json`、OCR 模型、`run_task.py` 与 `start_task.bat`）。
+- **吸收 MaaFramework 社区最佳实践的省心利器**：
+  - **一键绿幕去背（`green_mask: true`）**：借鉴 `Auto-Green-Background`，自动涂绿圆形/异形图标周边动态背景并保留原图随时可还原；
+  - **单步「🎯 测画面（仅识别）」与「▶ 从此续跑」**：借鉴 `MaaPipelineEditor` / `MaaDebugger`，调参数不发点击立刻看得分与画框，长流程支持断点续跑；
+  - **五大原生算法 + 跨服换肤一键追加变体**：支持 `OCR` / `TemplateMatch` / `FeatureMatch`（抗流光）/ `ColorMatch`（一键吸色测开关红点）/ `DirectHit`，换服换皮肤点一下自动追加数组变体；
+  - **试跑复盘时间轴 + 失败证据包 + `--doctor` 环境体检**：借鉴 `MaaTrace` / `MaaEvidenceKit` / `create-maa-project`，自动留存 `last_trace.json` 与失败现场截图，导出的 JSON 按 `prettier-plugin-maafw-sort` 生命周期顺序优雅排版。
 
 ## 快速开始
 
