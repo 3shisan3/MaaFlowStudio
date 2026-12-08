@@ -1,0 +1,16 @@
+{
+    "maafw_dir": "",
+    "ocr_model_dir": "",
+    "default_maapcr_dir": "",
+    "default_m9a_dir": "",
+    "adb_path": "",
+    "target_long_side": 1280,
+    "capture_fps": 8,
+    "anti_lag_profile": "standard",
+    "pipeline_format": "v1",
+    "vlm_api_base": "",
+    "vlm_api_key": "",
+    "vlm_model": "",
+    "host": "127.0.0.1",
+    "port": 18765
+}

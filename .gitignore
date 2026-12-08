@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# 本地配置（可能包含个人路径与 API Key，切勿提交！）
+config.json
+
+# 运行时录制数据、导出产物、日志与二进制 runtime
+sessions/
+exports/
+logs/
+runtime/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

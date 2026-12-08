@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MaaFlowStudio · 玩一遍自动生成游戏脚本</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">M</div>
+      <div>
+        <div class="brand-title">MaaFlowStudio</div>
+        <div class="brand-sub">示教录制 · 自动抠图/OCR · 抗卡顿自动复点</div>
+      </div>
+    </div>
+
+    <div class="stepper" id="stepper">
+      <div class="step-pill active" data-stage="1"><span class="num">1</span>连游戏</div>
+      <div class="step-arrow">→</div>
+      <div class="step-pill" data-stage="2"><span class="num">2</span>玩一遍录制</div>
+      <div class="step-arrow">→</div>
+      <div class="step-pill" data-stage="3"><span class="num">3</span>试跑 & 一键导出</div>
+    </div>
+
+    <div class="topbar-actions">
+      <span class="status-chip" id="runtimeChip">内核检测中...</span>
+      <button class="btn ghost" id="btnHistory">历史工程</button>
+      <button class="btn ghost" id="btnSettings">⚙️ 设置 / AI</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- 左侧：实时游戏监管与操作画布 -->
+    <section class="panel left-panel">
+      <!-- 设备连接条 -->
+      <div class="connect-bar">
+        <div class="mode-tabs" id="connModeTabs">
+          <button class="tab-btn active" data-mode="adb">📱 安卓模拟器 (ADB)</button>
+          <button class="tab-btn" data-mode="win32">🖥️ PC 游戏窗口</button>
+          <button class="tab-btn" data-mode="demo">🎮 演示靶场（体验/测卡顿）</button>
+        </div>
+
+        <div class="conn-controls" id="connControlsAdb">
+          <button class="btn small" id="btnScanAdb">🔍 扫描模拟器</button>
+          <select id="selectAdb" class="input select-grow"></select>
+          <button class="btn primary small" id="btnConnectAdb">🔗 连接</button>
+          <button class="btn danger small hidden" id="btnDisconnectAdb">断开</button>
+        </div>
+
+        <div class="conn-controls hidden" id="connControlsWin32">
+          <input id="win32Filter" class="input" style="width:150px" placeholder="筛选窗口名（可选）" />
+          <button class="btn small" id="btnScanWin32">🔍 扫描窗口</button>
+          <select id="selectWin32" class="input select-grow"></select>
+          <select id="selectWin32Preset" class="input" style="width:170px"></select>
+          <button class="btn primary small" id="btnConnectWin32">🔗 连接</button>
+          <button class="btn danger small hidden" id="btnDisconnectWin32">断开</button>
+        </div>
+
+        <div class="conn-controls hidden" id="connControlsDemo">
+          <button class="btn primary small" id="btnConnectDemo">▶ 启动离线演示游戏</button>
+          <label class="toggle-inline"><input type="checkbox" id="chkDemoLag" /> 模拟网络卡顿丢包（测自动复点）</label>
+          <label class="toggle-inline"><input type="checkbox" id="chkDemoPopup" /> 注入偶发弹窗（测接管补录）</label>
+          <button class="btn small" id="btnResetDemo">↺ 重置回主页</button>
+        </div>
+      </div>
+
+      <!-- 卡住接管补录横幅 -->
+      <div class="takeover-banner hidden" id="takeoverBanner">
+        <div>
+          <strong>⚠️ 试跑遇到未知画面/弹窗已暂停！</strong>
+          <span>请直接点击下方画面中要处理的按钮，系统将自动抠图/OCR并补录为全局容错分支（[JumpBack]）。</span>
+        </div>
+        <button class="btn small" id="btnCancelTakeover">取消接管</button>
+      </div>
+
+      <!-- 步骤截图查看/重裁横幅 -->
+      <div class="inspect-banner hidden" id="inspectBanner">
+        <div id="inspectTitle">正在预览步骤截图</div>
+        <div class="inspect-actions">
+          <button class="btn small warn" id="btnToggleRecrop">✂️ 拖框重裁素材</button>
+          <button class="btn small" id="btnBackLive">📺 返回实况画面</button>
+        </div>
+      </div>
+
+      <!-- 中央画布 -->
+      <div class="canvas-stage" id="canvasStage">
+        <div class="canvas-placeholder" id="canvasPlaceholder">
+          <div class="placeholder-icon">🎮</div>
+          <div class="placeholder-title">先在上方连接你的游戏（或启动「演示靶场」立即体验）</div>
+          <div class="placeholder-sub">连接后，点下方红色「开始录制」，像平时玩游戏一样直接点击画面走一遍流程即可！</div>
+        </div>
+        <canvas id="gameCanvas" class="hidden"></canvas>
+        <div class="rec-badge hidden" id="recBadge">
+          <span class="rec-dot"></span> 正在监管录制 · 已捕获 <strong id="recCount">0</strong> 步
+        </div>
+        <div class="coord-badge hidden" id="coordBadge">0, 0</div>
+      </div>
+
+      <!-- 底部核心操作栏 -->
+      <div class="action-bar">
+        <div class="action-left">
+          <button class="btn record-btn" id="btnRecordToggle" disabled>🔴 开始录制（玩一遍就行）</button>
+          <button class="btn primary hidden" id="btnMarkNextTask" title="录完一个日常后点一下，继续录下一个日常，自动拆成独立任务项">➕ 切分下一任务 (当前第1项)</button>
+          <label class="toggle-inline hidden" id="extHookWrap" title="勾选后可直接在真实 PC 游戏窗口内点击，后台自动同步录制">
+            <input type="checkbox" id="chkExtHook" /> 真窗口外挂监听
+          </label>
+        </div>
+        <div class="action-right">
+          <select id="selectAntiLag" class="input" title="抗卡顿与自动复点策略">
+            <option value="fast">⚡ 极速模式 (3.5s复点)</option>
+            <option value="standard" selected>🛡️ 标准抗卡顿 (6.5s自动复点·推荐)</option>
+            <option value="weak_net">🌧️ 弱网强容错 (12s最多5次复点)</option>
+          </select>
+          <button class="btn success" id="btnVerifyToggle" disabled>▶ 一键试跑验证</button>
+        </div>
+      </div>
+
+      <!-- 实时执行日志条 -->
+      <div class="log-strip">
+        <div class="log-header">
+          <span>实时动态日志</span>
+          <button class="btn-link" id="btnClearLog">清空</button>
+        </div>
+        <div class="log-body" id="logBody">
+          <div class="log-line muted">欢迎使用 MaaFlowStudio！连接游戏后点击「开始录制」即可自动采集素材与步骤。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右侧：自动生成的步骤精修与一键导出 -->
+    <section class="panel right-panel">
+      <div class="right-tabs">
+        <button class="rtab active" data-tab="steps">📋 自动识别流程 (<span id="stepBadge">0</span>)</button>
+        <button class="rtab" data-tab="export">📦 一键导出（MaaPCR / M9A / 新游戏）</button>
+      </div>
+
+      <!-- Tab 1: 步骤列表 -->
+      <div class="right-body" id="tabSteps">
+        <div class="task-meta-row">
+          <input id="inpTaskName" class="input" placeholder="任务英文标识（如 DailyClaim）" />
+          <input id="inpTaskLabel" class="input" placeholder="任务中文名称（如 日常一键领奖）" />
+        </div>
+
+        <div class="summary-bar" id="summaryBar">
+          <span>暂无录制步骤，请先在左侧点「开始录制」玩一遍流程。</span>
+        </div>
+
+        <div class="steps-toolbar">
+          <button class="btn small" id="btnAutoSplit" title="自动检测回到主页/录制分段，把一长串操作拆成多个独立任务项">🧩 智能拆分多任务</button>
+          <button class="btn small" id="btnReanalyze">🔄 重新识别</button>
+          <button class="btn small" id="btnVlmRefine" title="可选：若已配置联网多模态 AI，自动润色节点命名与弹窗分类">✨ AI 润色</button>
+          <button class="btn small" id="btnPreviewJson">📄 预览 JSON</button>
+        </div>
+
+        <div class="step-list" id="stepList">
+          <div class="empty-steps">
+            录制停止后，系统会自动：<br/>
+            1. 折叠网络卡顿导致的重复点击<br/>
+            2. 优先用原生 OCR 识别按钮文字（免抠图）<br/>
+            3. 纯图标按钮自动抠图 + 自检去重<br/>
+            4. 生成带「自动等待 + 卡顿复点」的 MaaFramework 流程
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: 一键导出 -->
+      <div class="right-body hidden" id="tabExport">
+        <div class="export-modes" id="exportModes">
+          <div class="export-card active" data-export="maapcr">
+            <div class="ec-title">🎯 导出到 MaaPCR</div>
+            <div class="ec-desc">生成 <code>assets/tasks/&lt;任务&gt;.json</code> 与素材图，100% 兼容 MaaPCR 校验规范</div>
+          </div>
+          <div class="export-card" data-export="m9a">
+            <div class="ec-title">🧩 导出到 M9A / 标准 v5</div>
+            <div class="ec-desc">输出标准 Pipeline v2 嵌套协议与素材目录，可直接放入 M9A 等项目</div>
+          </div>
+          <div class="export-card" data-export="new_project">
+            <div class="ec-title">🚀 新建其他游戏独立项目</div>
+            <div class="ec-desc">一键生成完整目录（含 interface.json、OCR 模型、独立启动器 start_task.bat）</div>
+          </div>
+        </div>
+
+        <div class="export-form">
+          <div class="form-row">
+            <label>任务标识 (英文/拼音)</label>
+            <input id="expTaskName" class="input" placeholder="例如 DailyRewardAuto" />
+          </div>
+          <div class="form-row">
+            <label>任务显示名 (中文)</label>
+            <input id="expTaskLabel" class="input" placeholder="例如 自动领取日常奖励" />
+          </div>
+
+          <div class="form-row" id="rowExpGroup">
+            <label>任务分组 (MaaPCR)</label>
+            <select id="expTaskGroup" class="input">
+              <option value="daily">daily (日常任务)</option>
+              <option value="combat">combat (战斗相关)</option>
+              <option value="shop">shop (商店)</option>
+              <option value="tools">tools (小工具)</option>
+            </select>
+          </div>
+
+          <div class="form-row hidden" id="rowExpProjectName">
+            <label>新游戏项目名称</label>
+            <input id="expProjectName" class="input" value="MaaNewGame" placeholder="例如 MaaStarRail / MaaMyGame" />
+          </div>
+
+          <div class="form-row">
+            <label id="lblExpTargetDir">目标项目目录（留空则导出到 MaaFlowStudio/exports/）</label>
+            <div style="display:flex;gap:6px">
+              <input id="expTargetDir" class="input" style="flex:1" placeholder="自动填好本机项目路径，也可留空导出独立包" />
+              <button class="btn small" id="btnInspectProject" type="button">🔍 检测项目</button>
+            </div>
+            <div class="project-detect-box hidden" id="projectDetectBox"></div>
+          </div>
+
+          <div class="form-row">
+            <label class="toggle-inline">
+              <input type="checkbox" id="chkExpCombo" checked />
+              多任务时同时生成一个「一条龙全执行」合集任务（纯 MaaFW v5 原生串联）
+            </label>
+          </div>
+
+          <div class="form-row" id="rowExpSplitFiles">
+            <label class="toggle-inline">
+              <input type="checkbox" id="chkExpSplitFiles" />
+              一任务一文件拆开导出（不勾选则合为一个多任务 JSON 包，与 MaaPCR DailyReward 同风格）
+            </label>
+          </div>
+
+          <div class="form-row" id="rowExpRegister">
+            <label class="toggle-inline">
+              <input type="checkbox" id="chkExpRegister" checked />
+              自动安全注册到目标项目的 <code>interface.json</code>（写入前自动创建 .bak 备份，并自动避让已有节点重名）
+            </label>
+          </div>
+
+          <div class="form-row" id="rowExpVerify">
+            <label class="toggle-inline">
+              <input type="checkbox" id="chkExpVerify" checked />
+              导入后自动调用 <code>MaaPCR/tools/verify_pipeline.py</code> 做官方全量校验
+            </label>
+          </div>
+
+          <div class="form-row hidden" id="rowExpCopyOcr">
+            <label class="toggle-inline">
+              <input type="checkbox" id="chkExpCopyOcr" checked />
+              自动复制本地 PaddleOCR 模型到新项目，确保双击 <code>start_task.bat</code> 开箱即用
+            </label>
+          </div>
+
+          <button class="btn primary large full" id="btnDoExport">📦 立即智能导入 / 导出成品</button>
+        </div>
+
+        <div class="export-result hidden" id="exportResult"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 弹窗：设置 & 可选 AI 配置 -->
+  <div class="modal-mask hidden" id="modalSettings">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>⚙️ 环境与可选 AI 增强配置</h3>
+        <button class="btn-icon" data-close="modalSettings">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label>MaaFramework DLL 目录（自动探测，通常无需修改）</label>
+          <input id="cfgMaafwDir" class="input" />
+        </div>
+        <div class="form-row">
+          <label>PaddleOCR 模型目录（含 det.onnx / rec.onnx / keys.txt）</label>
+          <input id="cfgOcrDir" class="input" />
+        </div>
+        <div class="form-row">
+          <label>本机 MaaPCR 项目目录</label>
+          <input id="cfgMaapcrDir" class="input" />
+        </div>
+        <hr class="divider" />
+        <div class="ai-note">
+          <strong>联网多模态 AI 增强（完全可选，不填 100% 本地离线正常用）：</strong><br/>
+          填好兼容 OpenAI 接口的视觉模型后，点击「✨ AI 语义润色」可自动看图优化节点中文名与弹窗分类。
+        </div>
+        <div class="preset-chips">
+          <button class="chip-btn" data-ai-preset="gemini">Gemini 兼容预设</button>
+          <button class="chip-btn" data-ai-preset="qwen">通义千问 Qwen-VL</button>
+          <button class="chip-btn" data-ai-preset="openai">OpenAI GPT-4o</button>
+          <button class="chip-btn" data-ai-preset="ollama">本地 Ollama</button>
+        </div>
+        <div class="form-row">
+          <label>API Base URL</label>
+          <input id="cfgVlmBase" class="input" placeholder="例如 https://dashscope.aliyuncs.com/compatible-mode/v1" />
+        </div>
+        <div class="form-row">
+          <label>模型名称 (Model)</label>
+          <input id="cfgVlmModel" class="input" placeholder="例如 qwen-vl-max / gemini-2.5-flash / gpt-4o-mini" />
+        </div>
+        <div class="form-row">
+          <label>API Key（留空表示保持原有密钥不变）</label>
+          <input id="cfgVlmKey" type="password" class="input" placeholder="sk-..." />
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close="modalSettings">取消</button>
+        <button class="btn primary" id="btnSaveSettings">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：历史录制工程 -->
+  <div class="modal-mask hidden" id="modalHistory">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>🗂️ 历史录制工程</h3>
+        <button class="btn-icon" data-close="modalHistory">✕</button>
+      </div>
+      <div class="modal-body" id="historyList"></div>
+    </div>
+  </div>
+
+  <!-- 弹窗：JSON 预览 -->
+  <div class="modal-mask hidden" id="modalJson">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <h3>📄 编译后的 MaaFramework Pipeline JSON 预览</h3>
+        <div style="display:flex;gap:8px;align-items:center">
+          <select id="jsonFmtSelect" class="input small">
+            <option value="v1">Pipeline v1 (MaaPCR 风格)</option>
+            <option value="v2">Pipeline v2 (M9A 风格)</option>
+          </select>
+          <button class="btn small" id="btnCopyJson">📋 复制</button>
+          <button class="btn-icon" data-close="modalJson">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <pre class="code-box" id="jsonPreviewCode"></pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
